@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
+
 import pytest
-from tunits.core import raw_WithUnit, raw_UnitArray
 from pyparsing import ParseException
+from tunits.core import raw_WithUnit, raw_UnitArray
 
 from tunits.core import BaseUnitData
 from tunits.core import DerivedUnitData
@@ -265,6 +267,85 @@ def test_parse_float_formula() -> None:
     C = db.get_unit('C')
 
     assert db.parse_unit_formula('2.06783276917e-15 J*s/C') == 2.06783276917e-15 * J * s / C
+
+
+def test_parse_unit_formula_caching_and_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
+    db = UnitDatabase(auto_create_units=False)
+    db.add_root_unit('m')
+    db.add_root_unit('s')
+    db.add_root_unit('kg')
+    m = db.get_unit('m')
+    s = db.get_unit('s')
+
+    get_unit_calls = 0
+    original_get_unit = db.get_unit
+
+    def counting_get_unit(unit_name: str, auto_create: bool | None = None) -> Any:
+        nonlocal get_unit_calls
+        get_unit_calls += 1
+        return original_get_unit(unit_name, auto_create)
+
+    monkeypatch.setattr(db, 'get_unit', counting_get_unit)
+
+    first = db.parse_unit_formula('m/s^2')
+    second = db.parse_unit_formula('m/s^2')
+    assert first == m / s**2
+    assert second == m / s**2
+    assert get_unit_calls == 2
+
+    # Adding a unit invalidates the cached formula result so the new definition is observed.
+    db.add_scaled_unit('km', 'm', exp10=3)
+    third = db.parse_unit_formula('m/s^2')
+    assert third == m / s**2
+    assert get_unit_calls == 4
+
+    # Failing auto_create=False parse must not populate the cache.
+    with pytest.raises(KeyError):
+        db.parse_unit_formula('unknownUnit/s', auto_create=False)
+    with pytest.raises(KeyError):
+        db.parse_unit_formula('unknownUnit/s', auto_create=False)
+    assert get_unit_calls == 6
+
+    # auto_create=True creates the missing unit and caches the resulting compound Value.
+    auto_val = db.parse_unit_formula('unknownUnit/s', auto_create=True)
+    cached_auto = db.parse_unit_formula('unknownUnit/s', auto_create=False)
+    assert cached_auto == auto_val
+    assert get_unit_calls == 8
+    assert auto_val == original_get_unit('unknownUnit', False) / s
+
+
+def test_parse_unit_formula_cache_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    db = UnitDatabase(auto_create_units=False)
+    db.add_root_unit('m')
+    db.add_root_unit('s')
+    m_per_s = db.get_unit('m') / db.get_unit('s')
+
+    for i in range(4096):
+        val_i = db.parse_unit_formula(f'{i + 1} m/s')
+        assert val_i == (i + 1) * m_per_s
+
+    get_unit_calls = 0
+    original_get_unit = db.get_unit
+
+    def counting_get_unit(unit_name: str, auto_create: bool | None = None) -> Any:
+        nonlocal get_unit_calls
+        get_unit_calls += 1
+        return original_get_unit(unit_name, auto_create)
+
+    monkeypatch.setattr(db, 'get_unit', counting_get_unit)
+
+    # All 4096 distinct entries fit in the cache.
+    assert db.parse_unit_formula('1 m/s') == m_per_s
+    assert db.parse_unit_formula('4096 m/s') == 4096 * m_per_s
+    assert get_unit_calls == 0
+
+    # Adding another formula evicts the oldest cached formula instead of growing unboundedly.
+    assert db.parse_unit_formula('4097 m/s') == 4097 * m_per_s
+    assert get_unit_calls == 2
+    assert db.parse_unit_formula('4096 m/s') == 4096 * m_per_s
+    assert get_unit_calls == 2
+    assert db.parse_unit_formula('1 m/s') == m_per_s
+    assert get_unit_calls == 4
 
 
 def test_is_consistent_with_database() -> None:
