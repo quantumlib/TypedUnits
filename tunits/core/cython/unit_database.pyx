@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     import pyparsing
 
 
+_MAX_FORMULA_CACHE_SIZE: int = 4096
+
+
 class UnitDatabase:
     """
     Values defined in unit_array do not actually store a unit object, the unit
@@ -34,6 +37,7 @@ class UnitDatabase:
         interpreted as new units or not by default.
         """
         self.known_units: Dict[str, Value] = {}
+        self._formula_cache: Dict[str, Value] = {}
         self.auto_create_units = auto_create_units
 
     def get_unit(self, unit_name: str, auto_create: Optional[bool] = None) -> Value:
@@ -62,12 +66,18 @@ class UnitDatabase:
         """
         if formula in self.known_units:
             return self.known_units[formula]
+        cached = self._formula_cache.get(formula)
+        if cached is not None:
+            return cached
         parsed = unit_regex.parse_string(formula)
         result = Value(parsed.factor or 1)
         for item in parsed.posexp:
             result *= self._parse_unit_item(item, +1, auto_create)
         for item in parsed.negexp:
             result *= self._parse_unit_item(item, -1, auto_create)
+        if len(self._formula_cache) >= _MAX_FORMULA_CACHE_SIZE:
+            self._formula_cache.pop(next(iter(self._formula_cache)))
+        self._formula_cache[formula] = result
         return result
 
     def _parse_unit_item(
@@ -99,6 +109,7 @@ class UnitDatabase:
                 % (unit_name, self.known_units[unit_name].in_base_units())
             )
         self.known_units[unit_name] = unit_base_value
+        self._formula_cache.clear()
 
     def add_root_unit(self, unit_name: str) -> None:
         """
